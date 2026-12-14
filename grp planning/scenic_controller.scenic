@@ -9,9 +9,14 @@ import random
 
 param map = localPath('../../../../CarlaUE4/Content/Carla/Maps/OpenDrive/Town10HD.xodr')
 
-def get_random_vector(network, road_element, avoid_junctions=True):
-    all_lane_sections = [x for x in list(network.elements.keys()) if isinstance(network.elements[x], road_element)]
-    choice = random.choice(all_lane_sections)
+def get_random_vector(network, road_element, avoid_junctions=True, id=None):
+    if id:
+        choice = id
+    else:
+        all_lane_sections = [x for x in list(network.elements.keys()) if isinstance(network.elements[x], road_element)]
+        choice = random.choice(all_lane_sections)
+
+    print(f"[{choice}] {network.elements[choice].id}")
     return new Point on network.elements[choice]
 
 class EmptyAction(Action):
@@ -50,7 +55,7 @@ behavior DPPBehavior(goal, timeout=180, ps="dlite", mp="basic"):
             break
 
     if t >= timeout:
-        print(f"Scene: Agent timed out. Distance from goal {goal_distance}")
+        print(f"Scene: Agent timed out.")
     else:
         print("Scene: Agent reached goal.")
 

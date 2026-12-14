@@ -21,10 +21,10 @@ import random
 sys.path.insert(0, "/home/ubuntu/persistent/CARLA_LATEST/PythonAPI/carla")
 from agents.navigation.scenic_controller import DPPBehavior, MoveableObstacleBehavior, get_random_vector
 
-start = get_random_vector(network, Lane)
-goal = get_random_vector(network, Lane)
+start = get_random_vector(network, LaneSection, id="road20_sec0_lane-2")
+goal = get_random_vector(network, LaneSection, id="road10_sec0_lane2")
 
 ego = new Car at start, with behavior DPPBehavior(goal, timeout=globalParameters.timeout, mp=globalParameters.mp, ps=globalParameters.ps), with color Color(1, 0, 0)
-blocker = new Car ahead of ego by 10, with behavior MoveableObstacleBehavior(FollowLaneBehavior, timer=120)
+blocker = new Car ahead of ego by 10, with behavior MoveableObstacleBehavior(FollowLaneBehavior, timer=240)
 
-mutate blocker by globalParameters.noise 
+#mutate blocker by globalParameters.noise 

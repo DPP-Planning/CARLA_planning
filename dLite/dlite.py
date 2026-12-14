@@ -77,6 +77,7 @@ class DStarLite:
         waypoint_graph=None,
         waypoint_lookup=None,
         debug_draw_costs=False,
+        metrics=None
     ):
         self.world = world
         self.map = world.get_map()
@@ -112,7 +113,11 @@ class DStarLite:
         self.perception_state = PerceptionState()
         self._waypoint_spatial_index = self._build_waypoint_spatial_index()
         
+        self._metrics = metrics
         self.nodes_expanded = 0
+
+    def _write_metrics(self):
+        if self._metrics: self._metrics.save("dlite.csv")
 
     def _location_key(self, location, bucket_size=None):
         bucket_size = bucket_size or self.resolution
@@ -361,6 +366,8 @@ class DStarLite:
             self.U.remove(u)
 
     def compute_shortest_path(self):
+        if self._metrics:
+            self._metrics.record_replan()
         while (self.U.top_key() < self.calculate_key(self.start)) or (self.rhs[self.start.id] > self.g[self.start.id]):
             u = self.U.top()
             k_old = self.U.top_key()
@@ -372,6 +379,7 @@ class DStarLite:
                 self.g[u.id] = self.rhs[u.id]
                 self.U.remove(u)
                 for s in self.predecessors(u):
+                    if self._metrics: self._metrics.record_expansion()
                     self.path.append(s)
                     if s != self.goal:
                         self.rhs[s.id] = min(self.rhs[s.id], self.heuristic_c(s, u) + self.g[u.id])
@@ -382,6 +390,7 @@ class DStarLite:
                 pred = self.predecessors(u)
                 pred.append(u)
                 for s in pred:
+                    if self._metrics: self._metrics.record_expansion()
                     self.path.append(s)
                     if self.rhs[s.id] == self.heuristic_c(s, u) + self.g_old:
                         #print('locally consistent!')
@@ -536,9 +545,8 @@ class ThreadedDStarLite:
         #     "Threaded usage will NOT call DStarLite.main() automatically. "
         #     "Use get_best_successor() from main thread to move the vehicle."
         # )
-        self._avoidance_cluster = {}
+        self._cluster = {}
         self._visited = []
-        self.wp_getter = None
 
     # --- Public API -----------------------------------------------------
 
@@ -568,87 +576,47 @@ class ThreadedDStarLite:
         if self._planner_thread:
             self._planner_thread.join(timeout=join_timeout)
 
-    def set_obstacles(self, seen_obstacles_snapshot):
-        print("[ThreadedDStarLite] Updating Obstacle Perception")
-        snapshot_waypoints = [self._dstar._closest_generated_waypoint(self._dstar.map.get_waypoint(x['location'])) for x in seen_obstacles_snapshot]
-        snapshot_ids = [x.id for x in snapshot_waypoints]
+    def set_obstacles(self, seen_obstacles_snapshot):           
+        if self._stop_event.is_set():
+            return
+
+        vehicle_extent = max(self._dstar.vehicle.bounding_box.extent.x, self._dstar.vehicle.bounding_box.extent.y)
+
+        gen_snapshot = {}
+
+        for entry in seen_obstacles_snapshot:
+            gen_wp = self._dstar._closest_generated_waypoint(self._dstar.map.get_waypoint(entry['location']))
+            gen_snapshot[gen_wp.id] = entry 
+
+            # self._cluster[gen_wp.id] = self._generate_obstacle_cluster(entry, vehicle_extent)
 
         with self._lock:
-            # Cleared 
-            for (obs_id, obs) in self._dstar.all_obst_wps.copy().items():
-                if obs_id not in snapshot_ids:
-                    self._needs_replan.set()
+            current_ids = set(self._dstar.all_obst_wps.keys())
+            snapshot_ids = set(gen_snapshot.keys())
 
-                    if obs_id in self._dstar.all_obst_wps.keys(): del self._dstar.all_obst_wps[obs_id]
-                    if obs_id in self._dstar.new_obst_wps.keys(): del self._dstar.new_obst_wps[obs_id]
-                    self._dstar.cleared_obst_wps[obs_id] = obs
+            cleared = current_ids - snapshot_ids
+            new = snapshot_ids - current_ids
 
-                    if obs_id in self._avoidance_cluster.keys():
-                        for wpt in self._avoidance_cluster[obs_id]:
-                            if wpt.id in self._dstar.all_obst_wps.keys(): del self._dstar.all_obst_wps[wpt.id]
-                            if wpt.id in self._dstar.new_obst_wps.keys(): del self._dstar.new_obst_wps[wpt.id]
-                            self._dstar.cleared_obst_wps[wpt.id] = wpt
-                            
-                        del self._avoidance_cluster[obs_id]
-                   
-            # New Obstacle    
-            for entry in seen_obstacles_snapshot:
-                # obs_speed = entry['velocity']
-                # if obs_speed.x > 5.0 and obs_speed.y > 5.0: 
-                #     continue 
+            for c_id in cleared:
+                self._dstar.cleared_obst_wps[c_id] = self._dstar.all_obst_wps[c_id]
+                if c_id in self._dstar.all_obst_wps.keys(): del self._dstar.all_obst_wps[c_id]
+                if c_id in self._dstar.new_obst_wps.keys(): del self._dstar.new_obst_wps[c_id]
 
-                entry_wpt = self._dstar._closest_generated_waypoint(
-                    self._dstar.map.get_waypoint(
-                        entry['location']
-                    )
-                )
+                # if self._cluster.get(c_id):
+                #     for wp in self._cluster[c_id]:
+                #         self._dstar.cleared_obst_wps[wp.id] = wp
+                #         if wp.id in self._dstar.all_obst_wps.keys(): del self._dstar.all_obst_wps[wp.id]
+                #         if wp.id in self._dstar.new_obst_wps.keys(): del self._dstar.new_obst_wps[wp.id]
 
-                if entry_wpt.id not in self._dstar.all_obst_wps.keys():
-                    self._needs_replan.set()
-                    self._dstar.add_obst_loc_to_obst_wp(entry['location'])
+            for n_id in new:
+                self._dstar.add_obst_loc_to_obst_wp(gen_snapshot[n_id]['location'])
 
-                    self._avoidance_cluster[entry_wpt.id] = [entry_wpt]
-                    all_wps = getattr(self._dstar, "all_waypoints", [])
+                # if self._cluster.get(n_id):
+                #     for wp in self._cluster[n_id]:
+                #         self._dstar.add_obst_loc_to_obst_wp(wp.transform.location)
 
-                    for wp in all_wps:  
-                        if wp.transform.location.distance(entry['location']) < 5.0 and wp.lane_id == entry_wpt.lane_id:
-                            self._dstar.add_obst_loc_to_obst_wp(wp.transform.location)
-                            self._avoidance_cluster[entry_wpt.id].append(wp)
-                        if wp.transform.location.distance(entry['location']) < max(self._dstar.vehicle.bounding_box.extent.x, self._dstar.vehicle.bounding_box.extent.y) + 1.0:
-                            self._dstar.add_obst_loc_to_obst_wp(wp.transform.location)
-                            self._avoidance_cluster[entry_wpt.id].append(wp)
-
-    def signal_obstacle(self, location):
-        #print("[ThreadedDStarLite] signaling obstacle")
-
-        with self._lock:
-            try:
-                obstacle_waypoint = self._dstar.add_obst_loc_to_obst_wp(location)
-                if obstacle_waypoint is not None:
-                    self._needs_replan.set()
-            except Exception as e:
-                print("[ThreadedDStarLite] signal_obstacle() error:", e)
-
-        #print("[ThreadedDStarLite] obstacle signaled")
-
-    def signal_cleared(self, location):
-        """
-        Restore rhs value to a waypoint and remove it from the obstacle dictionary.
-        Inverse operation of signal_obstacle.
-        """
-
-        with self._lock:
-            try:
-                gen_wp = self._dstar._closest_generated_waypoint(self._dstar.map.get_waypoint(location))
-                if gen_wp.id in self._dstar.all_obst_wps.keys(): del self._dstar.all_obst_wps[gen_wp.id]
-                if gen_wp.id in self._dstar.new_obst_wps.keys(): del self._dstar.new_obst_wps[gen_wp.id]
-
-                self._dstar.cleared_obst_wps[gen_wp.id] = gen_wp
-
+            if len(cleared) > 0 or len(new) > 0:
                 self._needs_replan.set()
-
-            except Exception as e:
-                print("ThreadedDStarLite] signal_cleared() error:", e)
 
     def request_replan(self):
         print("[ThreadedDStarLite] Replan requested.")
@@ -706,7 +674,7 @@ class ThreadedDStarLite:
                         entry = approx
                         g_s = approx['g']
 
-                self._dstar.world.debug.draw_string(s.transform.location, f"[ ] - {g_s}", color = carla.Color(r=200, b=110, g=0), life_time=0.0)
+                # self._dstar.world.debug.draw_string(s.transform.location, f"[ ] - {g_s}", color = carla.Color(r=200, b=110, g=0), life_time=0.0)
 
                 try:
                    h = self._dstar.heuristic_c(current_waypoint, s)
@@ -746,6 +714,31 @@ class ThreadedDStarLite:
 
         return None
 
+    def _generate_obstacle_cluster(self, entry, vehicle_extent):
+        entry_wpt = self._dstar._closest_generated_waypoint(
+            self._dstar.map.get_waypoint(entry["location"])
+        )
+        obs_extent = max(
+            entry["actor"].bounding_box.extent.x,
+            entry["actor"].bounding_box.extent.y,
+        )
+
+        cluster = []
+        all_wps = getattr(self._dstar, "all_waypoints", [])
+        
+        for wp in all_wps:
+            if wp.id == entry_wpt.id:
+                continue
+
+            distance = wp.transform.location.distance(entry["location"])
+            same_lane = wp.lane_id == entry_wpt.lane_id
+            threshold = vehicle_extent + obs_extent + (2.0 if same_lane else 0.0)
+
+            if distance < threshold:
+                cluster.append(wp)
+
+        return cluster
+
     def _planner_loop(self):
         """Background loop that recomputes compute_shortest_path when needed and updates snapshot."""
         print("[ThreadedDStarLite] Planner thread started.")
@@ -761,9 +754,9 @@ class ThreadedDStarLite:
                 break
 
             distance_from_goal = self._dstar.vehicle.get_location().distance(self._dstar.goal.transform.location)
-            if distance_from_goal < 3.5:
+            if distance_from_goal < 8:
                 self._stop_event.set()
-                print(f"[ThreadedDStarLite] Goal reached (distance {distance_from_goal}). Exiting.")
+                print(f"[ThreadedDStarLite] Goal reached. Exiting.")
                 continue
 
             if not self._needs_replan.is_set():
@@ -771,7 +764,7 @@ class ThreadedDStarLite:
                 continue
 
             if self._needs_replan.is_set():
-                print(f"[ThreadedDStarLite] Planning...")
+                #print(f"[ThreadedDStarLite] Planning...")
                 self._needs_replan.clear()
                 self._planner_idle.clear()
                 self._visited = []
@@ -808,7 +801,7 @@ class ThreadedDStarLite:
                         self._cost_update_cleared()
                         self._dstar.compute_shortest_path()
 
-                    print(f"[ThreadedDStarLite] Finished computing shortest path. Entering idle.")
+                    #print(f"[ThreadedDStarLite] Finished computing shortest path. Entering idle.")
 
                     self._dstar.new_obst_wps = {}
                     self._dstar.cleared_obst_wps = {}
@@ -824,6 +817,7 @@ class ThreadedDStarLite:
                         print("[ThreadedDStarLite] _build_waypoint_index() error:", e)
                 self._planner_idle.set()
         self._stop_event.set()
+        self._dstar._write_metrics()
         print("[ThreadedDStarLite] Planner thread exiting.")
 
     def _cost_update_obstacles(self):

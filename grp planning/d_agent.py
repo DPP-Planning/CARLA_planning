@@ -5,6 +5,7 @@ sys.path.insert(0, "/home/ubuntu/persistent/CARLA_LATEST/PythonAPI/carla")
 from agents.navigation.basic_agent import BasicAgent
 from agents.navigation.controller import VehiclePIDController
 from agents.navigation.Generate_map import gen_map_initial
+from agents.navigation.metrics_collector import MetricsCollector
 from agents.tools.misc import get_speed
 
 from queue import Queue
@@ -25,6 +26,7 @@ class DPP_Controller():
         self._destination = destination
         self._world = self._vehicle.get_world()
         self._map = self._world.get_map()
+        self._metrics = MetricsCollector(search_module)
 
         map_data = gen_map_initial(
             self._map,
@@ -38,22 +40,26 @@ class DPP_Controller():
         self._search = None
         self._agent = None
 
+        goal_waypoint = self._map.get_waypoint(self._destination)
+
         if search_module == "dlite":
             self._search = ThreadedDStarLite(DStarLite(
                 self._world,
                 self._map.get_waypoint(self._vehicle.get_location()),
-                self._map.get_waypoint(self._destination),
+                goal_waypoint,
                 self._all_waypoints,
                 self._wp_pts,
                 self._vehicle,
                 waypoint_graph=map_data.waypoint_graph,
-                waypoint_lookup=map_data.waypoint_lookup
+                waypoint_lookup=map_data.waypoint_lookup,
+                metrics=self._metrics
             ))
         elif search_module == "astar":
             self._search = ThreadedAStar(
-                self._destination,
+                goal_waypoint,
                 self._vehicle,
-                self._world         
+                self._world,
+                metrics=self._metrics         
             )
         else:
             self._search = None
@@ -126,6 +132,7 @@ class BasicAgentD(BasicAgent):
         self._destination = destination
         self._search = search
         self._last_snap = None
+        self._perception_change_delay = 2
 
     def start(self, start_thread=True):
         self._init_controller()
@@ -147,87 +154,112 @@ class BasicAgentD(BasicAgent):
         """
         self._debug = False
 
+        in_junction = self._map.get_waypoint(self._vehicle.get_location()).is_junction
         obey_traffic_lights = False
         obs_radius_padding = 1.5
         cons_radius_padding = 1.0
-        min_obs_distance = max(self._vehicle.bounding_box.extent.x, self._vehicle.bounding_box.extent.y) + obs_radius_padding
         consumption_range = self._sampling_radius + cons_radius_padding
-
-        if self._debug: print("entered run_step")
-        if self._vehicle.get_location().distance(self._destination) < 3.5: self._stop_event.set()
-
-        in_junction = self._map.get_waypoint(self._vehicle.get_location()).is_junction
+        vehicle_extent_x = self._vehicle.bounding_box.extent.x 
+        vehicle_extent_y = self._vehicle.bounding_box.extent.y
         hazard_obstacle = False
         hazard_light = False
         changed_perception = False
         vehicle_speed = get_speed(self._vehicle) / 5
 
-        self._tick_seen_obstacles()
+        if self._debug: print("entered run_step")
+        if self._vehicle.get_location().distance(self._destination) < 3.5: self._stop_event.set()
 
+        self._tick_seen_obstacles()
         snapshot = self._get_seen_obstacles_snapshot()
 
-        if [self._map.get_waypoint(entry['location']).id for entry in snapshot] != self._last_snap:
+        new_hash = self._hash_snapshot(snapshot)
+
+        if new_hash != self._last_snap or self._last_snap is None:
             changed_perception = True
+            self._search.set_obstacles(self._snapshot_filter_stationary(snapshot))
             self._blocked.clear()
-
-        if self.last_wp is None:
-            self.last_wp = self._map.get_waypoint(self._vehicle.get_location())
-
-        if len(self._queue) <= self._q_max // 2 and not self._blocked.is_set():
-            self._get_next_waypoints()
-
-        if len(self._queue) == 0:
-            if self._debug: print(" - could not get waypoints from GNW, returning empty control")
-            control = carla.VehicleControl()
-            self.add_emergency_stop(control)
-            return control
-
-        target_wp = self._queue[0]
-        target_distance = self._vehicle.get_location().distance(target_wp.transform.location)
-
-        control = self._vehicle_controller.run_step(
-            self._target_speed,
-            target_wp
-        )
-
-        if target_distance < consumption_range:
-            self.last_wp = target_wp
-            self._queue.popleft()
-
-        plan_waypoints = [wp for wp in self._queue]
-
-        if len(plan_waypoints) > 0:
-            for obs_data in snapshot:
-                velocity = obs_data['velocity']
-
-                if abs(velocity.x) >= vehicle_speed  or abs(velocity.y) >= vehicle_speed:
-                    continue
-
-                actor = obs_data['actor']
-                if not actor.is_alive:
-                    continue
-
-                obs_mesh = obs_data['mesh']
-                obs_wpt = self._map.get_waypoint(obs_mesh.center.location)
-
-                plan_waypoints.sort(key=lambda x: x.transform.location.distance(obs_wpt.transform.location))
-
-                obstacle_dist = plan_waypoints[0].transform.location.distance(obs_wpt.transform.location)
-                if obstacle_dist < min_obs_distance:
-                    hazard_obstacle = True
+            print("[BasicAgentD] Cleared Blocked Flag")
             
-        max_tlight_distance = self._base_tlight_threshold + self._speed_ratio * vehicle_speed
-        affected_by_tlight, _ = self._affected_by_traffic_light(self._lights_list, max_tlight_distance)
-        if affected_by_tlight and obey_traffic_lights:
-            hazard_light = True
+        self._last_snap = new_hash
 
-        if hazard_obstacle or hazard_light:
-            control = self.add_emergency_stop(control)
+        if not self._blocked.is_set():
+            if self.last_wp is None:
+                self.last_wp = self._map.get_waypoint(self._vehicle.get_location())
 
-        if hazard_obstacle and not in_junction:
-            self._queue.clear()
+            if len(self._queue) <= self._q_max // 2 and not self._blocked.is_set():
+                self._get_next_waypoints()
 
-        return control
+            if len(self._queue) == 0:
+                control = carla.VehicleControl()
+                self.add_emergency_stop(control)
+                return control
+        
+            target_wp = self._queue[0]
+            target_distance = self._vehicle.get_location().distance(target_wp.transform.location)
+
+            control = self._vehicle_controller.run_step(
+                self._target_speed,
+                target_wp
+            )
+
+            if target_distance < consumption_range:
+                #print("[BasicAgentD] Consumed a Waypoint")
+                if target_wp.transform.location.distance(self._destination) < 3.5:
+                    print("[BasicAgentD] Consumed Goal")
+                    self._stop_event.set()
+                    self.add_emergency_stop(control)
+                    return control
+                self.last_wp = target_wp
+                self._queue.popleft()
+
+            plan_waypoints = [wp for wp in self._queue]
+
+            if len(plan_waypoints) > 0:
+                for obs_data in snapshot:
+                    velocity = obs_data['velocity']
+
+                    if abs(velocity.x) >= vehicle_speed  or abs(velocity.y) >= vehicle_speed:
+                        continue
+
+                    actor = obs_data['actor']
+                    if not actor.is_alive:
+                        continue
+
+                    obs_mesh = obs_data['mesh']
+                    obs_wpt = self._map.get_waypoint(obs_mesh.center.location)  
+
+                    closest = min(plan_waypoints, key=lambda x: x.transform.location.distance(obs_wpt.transform.location))
+
+                    obs_extent_x = actor.bounding_box.extent.x
+                    obs_extent_y = actor.bounding_box.extent.y
+
+                    if closest.lane_id != obs_wpt.lane_id and not closest.is_junction:
+                        obs_extent = obs_extent_y
+                        vehicle_extent = vehicle_extent_y
+                    else:
+                        obs_extent = obs_extent_x
+                        vehicle_extent = vehicle_extent_x
+
+                    obstacle_dist = closest.transform.location.distance(obs_wpt.transform.location)
+                    if obstacle_dist < vehicle_extent + obs_extent:
+                        self._world.debug.draw_string(closest.transform.location, "*", life_time=0.0)
+                        hazard_obstacle = True
+                        break
+                
+            max_tlight_distance = self._base_tlight_threshold + self._speed_ratio * vehicle_speed
+            affected_by_tlight, _ = self._affected_by_traffic_light(self._lights_list, max_tlight_distance)
+            if affected_by_tlight and obey_traffic_lights: 
+                hazard_light = True
+
+            if hazard_obstacle and hazard_light: 
+                control = self.add_emergency_stop(control)
+            elif hazard_obstacle:
+                control = self.add_emergency_stop(control)
+
+            # if changed_perception:
+            #     self._queue.clear()
+
+            return control
 
     def stop_vehicle(self):
         control = carla.VehicleControl()
@@ -270,23 +302,28 @@ class BasicAgentD(BasicAgent):
 
         print("[BasicAgentD] motion planner started")
 
-        distance_from_goal = self._vehicle.get_location().distance(self._destination)
-
         try:
             while not self._stop_event.is_set():
-
                 distance_from_goal = self._vehicle.get_location().distance(self._destination)
+
+                if distance_from_goal < 3.5: 
+                    self._stop_event.set()
+                    continue
 
                 if not self._vehicle.is_alive:
                     self._stop_event.set()
                     print("[BasicAgentD] agent vehicle died unexpectedly")
+                    continue
 
-                else:
-                    control_signal = self.run_step()
+                control_signal = self.run_step()
+                if control_signal: 
                     self._vehicle.apply_control(control_signal)    
+                else:
+                    self.stop_vehicle()
+ 
         except Exception as e:
                 self._stop_event.set()
-                print("[BasicAgentD] run_step() error. Terminating.")
+                print(f"[BasicAgentD] run_step error {e}. Terminating.")
 
         print("[BasicAgentD] motion planner terminated")
 
@@ -295,15 +332,22 @@ class BasicAgentD(BasicAgent):
         Keep getting current best route successors until the queue is full.
         """
 
-        if self._search._needs_replan.is_set():
+        if self._search._needs_replan.is_set(): 
+            print("[BasicAgentD] Search is still planning")
             return
 
         current_waypoint = self._queue[-1] if len(self._queue) > 0 else self.last_wp
+        if current_waypoint.transform.location.distance(self._destination) < 3.5:
+            # self._blocked.set()
+            return
+
+        print("[BasicAgentD] Getting next waypoints")
 
         visited = {wp.id for wp in self._queue}
         visited.add(current_waypoint.id)
 
         i = 0
+        succ = None
 
         while len(self._queue) < self._q_max:
             succ = self._search.get_best_successor(current_waypoint)
@@ -316,48 +360,38 @@ class BasicAgentD(BasicAgent):
 
             self._queue.append(succ)
 
-            #self._world.debug.draw_string(succ.transform.location, "*", color=carla.Color(r=0, g=255, b=0), life_time=0.0)
+            self._world.debug.draw_string(succ.transform.location, "*", color=carla.Color(r=0, g=255, b=0), life_time=0.0)
 
             visited.add(succ.id)
             current_waypoint = succ
+
             i += 1
 
-        if i == 0:
-            self._blocked.set()
+            if succ.transform.location.distance(self._destination) < 3.5:
+                print("[BasicAgentD] Exiting GWP Early: Last WP is at goal.")
+                break
 
-    def _update_obstacles(self):
-        """
-        Wraps around tick_seen_obstacles, adds extra logic for signalling obstacles
-        which left perception for D*
-        """
+        # if len(self._queue) != self._q_max:
+        #     print("[BasicAgentD] Setting Blocked Flag.")
+        #     self._blocked.set()
 
-        old_snap = self._get_seen_obstacles_snapshot()
-        self._tick_seen_obstacles()
-        new_snap = self._get_seen_obstacles_snapshot()
+        print(f"[BasicAgentD] Added {i} waypoints")
 
-        old_obs_wps = [self._search._dstar._closest_generated_waypoint(self._map.get_waypoint(x['location'])) for x in old_snap]
-        new_obs_wps = [self._search._dstar._closest_generated_waypoint(self._map.get_waypoint(x['location'])) for x in new_snap]
+    def _hash_snapshot(self, snapshot): 
+        return hash(frozenset([(entry['actor'].id, entry['position_changed']) for entry in snapshot]))
 
-        cleared = [x for x in old_obs_wps if x not in new_obs_wps]
+    def _snapshot_filter_stationary(self, snapshot):
+        vehicle_speed = get_speed(self._vehicle) / 5
 
-        if self._debug: print(f" - {len(cleared)} obstacles have left perception")
+        def abs_velocity(velocity):
+            return max(abs(velocity.x), abs(velocity.y))
 
-        for c in cleared:
-            local_wpt = c
-
-            if self._blockers.get(local_wpt.id):
-                for x in self._blockers[local_wpt.id]:
-                    self._search.signal_cleared(x.transform.location)
-
-                del self._blockers[local_wpt.id]
-
-        if len(cleared) > 0:
-            self._queue.clear()
+        return [entry for entry in snapshot if abs_velocity(entry['velocity']) < 1.0]
 
 if __name__ == "__main__":
     print("Entering main.")
 
-    client = carla.Client("localhost", 9000)
+    client = carla.Client("localhost", 2000)
     client.set_timeout(10)
     world = client.get_world()
 
@@ -377,7 +411,7 @@ if __name__ == "__main__":
         destination = carla.Location(point_b.transform.location)
 
         print("main: building Controller")
-        controller = DPP_Controller(vehicle, destination, spawn_points)
+        controller = DPP_Controller(vehicle, destination, spawn_points, agent_module="basic", search_module="dlite")
 
         print("main: starting agent")
         controller.start()
