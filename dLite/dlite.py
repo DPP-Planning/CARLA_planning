@@ -545,7 +545,6 @@ class ThreadedDStarLite:
         #     "Threaded usage will NOT call DStarLite.main() automatically. "
         #     "Use get_best_successor() from main thread to move the vehicle."
         # )
-        self._cluster = {}
         self._visited = []
 
     # --- Public API -----------------------------------------------------
@@ -588,8 +587,6 @@ class ThreadedDStarLite:
             gen_wp = self._dstar._closest_generated_waypoint(self._dstar.map.get_waypoint(entry['location']))
             gen_snapshot[gen_wp.id] = entry 
 
-            # self._cluster[gen_wp.id] = self._generate_obstacle_cluster(entry, vehicle_extent)
-
         with self._lock:
             current_ids = set(self._dstar.all_obst_wps.keys())
             snapshot_ids = set(gen_snapshot.keys())
@@ -602,18 +599,8 @@ class ThreadedDStarLite:
                 if c_id in self._dstar.all_obst_wps.keys(): del self._dstar.all_obst_wps[c_id]
                 if c_id in self._dstar.new_obst_wps.keys(): del self._dstar.new_obst_wps[c_id]
 
-                # if self._cluster.get(c_id):
-                #     for wp in self._cluster[c_id]:
-                #         self._dstar.cleared_obst_wps[wp.id] = wp
-                #         if wp.id in self._dstar.all_obst_wps.keys(): del self._dstar.all_obst_wps[wp.id]
-                #         if wp.id in self._dstar.new_obst_wps.keys(): del self._dstar.new_obst_wps[wp.id]
-
             for n_id in new:
                 self._dstar.add_obst_loc_to_obst_wp(gen_snapshot[n_id]['location'])
-
-                # if self._cluster.get(n_id):
-                #     for wp in self._cluster[n_id]:
-                #         self._dstar.add_obst_loc_to_obst_wp(wp.transform.location)
 
             if len(cleared) > 0 or len(new) > 0:
                 self._needs_replan.set()
@@ -683,6 +670,14 @@ class ThreadedDStarLite:
 
                 cost = h + g_s
 
+                for w in self._dstar.all_obst_wps.values():
+                    if s.lane_id == w.lane_id:
+                        if s.transform.location.distance(w.transform.location) < 3.0:
+                            cost = float('inf')
+                    else:
+                        if s.transform.location.distance(w.transform.location) < 0.5:
+                            cost = float('inf')
+
                 if cost < best_cost:
                     best_cost = cost
                     best = s
@@ -713,31 +708,6 @@ class ThreadedDStarLite:
             return candidates[0]
 
         return None
-
-    def _generate_obstacle_cluster(self, entry, vehicle_extent):
-        entry_wpt = self._dstar._closest_generated_waypoint(
-            self._dstar.map.get_waypoint(entry["location"])
-        )
-        obs_extent = max(
-            entry["actor"].bounding_box.extent.x,
-            entry["actor"].bounding_box.extent.y,
-        )
-
-        cluster = []
-        all_wps = getattr(self._dstar, "all_waypoints", [])
-        
-        for wp in all_wps:
-            if wp.id == entry_wpt.id:
-                continue
-
-            distance = wp.transform.location.distance(entry["location"])
-            same_lane = wp.lane_id == entry_wpt.lane_id
-            threshold = vehicle_extent + obs_extent + (2.0 if same_lane else 0.0)
-
-            if distance < threshold:
-                cluster.append(wp)
-
-        return cluster
 
     def _planner_loop(self):
         """Background loop that recomputes compute_shortest_path when needed and updates snapshot."""

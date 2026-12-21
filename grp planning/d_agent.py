@@ -2,7 +2,7 @@ import sys
 
 sys.path.insert(0, "/home/ubuntu/persistent/CARLA_LATEST/PythonAPI/carla")
 
-from agents.navigation.basic_agent import BasicAgent
+from agents.navigation.basic_agent import BasicAgent, vec_to_loc, loc_to_vec, cubic_bz
 from agents.navigation.controller import VehiclePIDController
 from agents.navigation.Generate_map import gen_map_initial
 from agents.navigation.metrics_collector import MetricsCollector
@@ -14,6 +14,7 @@ import carla
 import random
 import threading
 import time
+import numpy as np
 
 from dLite.dlite import ThreadedDStarLite, DStarLite
 from astar import ThreadedAStar
@@ -302,28 +303,28 @@ class BasicAgentD(BasicAgent):
 
         print("[BasicAgentD] motion planner started")
 
-        try:
-            while not self._stop_event.is_set():
-                distance_from_goal = self._vehicle.get_location().distance(self._destination)
+        #try:
+        while not self._stop_event.is_set():
+            distance_from_goal = self._vehicle.get_location().distance(self._destination)
 
-                if distance_from_goal < 3.5: 
-                    self._stop_event.set()
-                    continue
-
-                if not self._vehicle.is_alive:
-                    self._stop_event.set()
-                    print("[BasicAgentD] agent vehicle died unexpectedly")
-                    continue
-
-                control_signal = self.run_step()
-                if control_signal: 
-                    self._vehicle.apply_control(control_signal)    
-                else:
-                    self.stop_vehicle()
- 
-        except Exception as e:
+            if distance_from_goal < 3.5:
                 self._stop_event.set()
-                print(f"[BasicAgentD] run_step error {e}. Terminating.")
+                continue
+
+            if not self._vehicle.is_alive:
+                self._stop_event.set()
+                print("[BasicAgentD] agent vehicle died unexpectedly")
+                continue
+
+            control_signal = self.run_step()
+            if control_signal:
+                self._vehicle.apply_control(control_signal)
+            else:
+                self.stop_vehicle()
+
+        #except Exception as e:
+        #        self._stop_event.set()
+        #        print(f"[BasicAgentD] run_step error {e}. Terminating.")
 
         print("[BasicAgentD] motion planner terminated")
 
@@ -358,6 +359,11 @@ class BasicAgentD(BasicAgent):
             if succ.id in visited:
                 break
 
+            if self._edge_id(succ)!= self._edge_id(current_waypoint):
+                print("[BasicAgentD] Computing BZ")
+                route_augment = self._compute_bz(current_waypoint, succ)
+                self._queue += route_augment
+
             self._queue.append(succ)
 
             self._world.debug.draw_string(succ.transform.location, "*", color=carla.Color(r=0, g=255, b=0), life_time=0.0)
@@ -377,6 +383,44 @@ class BasicAgentD(BasicAgent):
 
         print(f"[BasicAgentD] Added {i} waypoints")
 
+    def _compute_bz(self, wp1, wp2):
+        """
+        Creates a lane augment based on the cubic Bezier
+        to smooth out the transition between two waypoints on
+        different network edges within the route
+
+        Based on BasicAgent Bezier implementation.
+
+        """
+
+        augment = []
+
+        x_1, y_1 = wp1.transform.location.x, wp1.transform.location.y
+        x_2, y_2 = wp2.transform.location.x, wp2.transform.location.y
+
+        p0 = loc_to_vec(wp1.transform.location)
+        p1 = np.array([x_1 + (x_2 - x_1) * 0.75, y_1 + (y_2 - y_1) * 0.0, 0.0]) # control point
+        p2 = np.array([x_2 - (x_2 - x_1) * 0.75, y_2 - (y_2 - y_1) * 0.0, 0.0]) # control point
+        p3 = loc_to_vec(wp2.transform.location)
+
+        for t in np.linspace(0.0, 1.0, 30, endpoint=True):
+            pt = cubic_bz(p0, p1, p2, p3, t)
+            loc = vec_to_loc(pt)
+            augment.append(self._map.get_waypoint(loc))
+
+        return augment
+
+    def _edge_id(self, waypoint):
+        """
+        Identifies waypoints by their edge on the node network, defined as
+        an edge entry and edge exit tuple (n1, n2)
+
+        Used for determining when to implement Bezier optimizations
+
+        """
+
+        return self._global_planner._road_id_to_edge[waypoint.road_id][waypoint.section_id][waypoint.lane_id]
+
     def _hash_snapshot(self, snapshot): 
         return hash(frozenset([(entry['actor'].id, entry['position_changed']) for entry in snapshot]))
 
@@ -386,7 +430,7 @@ class BasicAgentD(BasicAgent):
         def abs_velocity(velocity):
             return max(abs(velocity.x), abs(velocity.y))
 
-        return [entry for entry in snapshot if abs_velocity(entry['velocity']) < 1.0]
+        return [entry for entry in snapshot if abs_velocity(entry['velocity']) <= vehicle_speed]
 
 if __name__ == "__main__":
     print("Entering main.")
